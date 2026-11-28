@@ -19,6 +19,7 @@ import pytest
 from app.backend.cos import HPParams, build_hit_mixtures, build_sum_dist, y_mixture
 from app.backend.mixed import (
     blocks_from_specs,
+    hit_kinds,
     hit_specs_from_cards,
     mixed_support,
     normalize_specs,
@@ -295,7 +296,9 @@ def test_mixed_gate_floor_matches_reachability():
     specs, ht = _mixed_setup()
     specs = normalize_specs(specs, _HP)
     bounds, cps = restart_save._split_bounds(len(specs), _CPS)
-    seg_blocks = [blocks_from_specs(specs[bounds[i]:bounds[i + 1]], _HP.beta)
+    kinds = hit_kinds(specs, _HP)
+    seg_blocks = [blocks_from_specs(specs[bounds[i]:bounds[i + 1]], _HP,
+                                    kinds[bounds[i]:bounds[i + 1]])
                   for i in range(len(bounds) - 1)]
     s_hi = mixed_support(specs, _HP)[1]
     be = restart_save._GridBackend(seg_blocks, specs, bounds, _HP, float(s_hi))
@@ -325,7 +328,7 @@ def test_block_starter_is_a_similarity_transform():
     """開始状態 s からの増分は、s=0 の分布の相似変換 (質量保存・平均が k 倍)。"""
     specs, _ht = _mixed_setup()
     specs = normalize_specs(specs, _HP)
-    blocks = blocks_from_specs(specs[:4], _HP.beta)      # HP依存ブロック
+    blocks = blocks_from_specs(specs[:4], _HP)      # HP依存ブロック
     assert blocks[0][0] == "y"
     grid = np.linspace(0.0, mixed_support(specs, _HP)[1], 20001)
     st = restart_save._BlockStarter(blocks[0], _HP)
@@ -339,7 +342,7 @@ def test_block_starter_is_a_similarity_transform():
     means = np.trapezoid(fs * grid, grid)
     assert means - s == pytest.approx(k * mean0, rel=2e-3)
     # 通常ブロックは平行移動のみ (k=1)
-    zb = blocks_from_specs(specs[4:12], _HP.beta)[0]
+    zb = blocks_from_specs(specs[4:12], _HP, ["z"] * 8)[0]
     assert zb[0] == "z"
     stz = restart_save._BlockStarter(zb, _HP)
     assert stz.scale_at(s) == 1.0

@@ -14,6 +14,9 @@ docs/discrete.md・docs/product.md を参照。
 
 - **積モデル** (HP依存, ミカ型): 累積ダメージ D = H̃_1(1 - Π Y_n), Y_n = 1 - β x_n。
   S = ln P = Σ ln Y_n の特性関数を COS 反転し、D = H̃_1(1 - e^S) で写す。
+  x_n は減衰前の基礎ダメージ。ゲームでは倍率を掛けた後の 1 Hit に減衰が掛かる
+  ので、積の表現は倍率·x が減衰の屈曲点 (DECAY_KNEE) 以下に収まる場合に限り厳密。
+  届きうるヒットは mixed.py がグリッド DP で扱う (docs/mixed.md §7)。
 """
 from __future__ import annotations
 
@@ -73,6 +76,32 @@ def _decay_scalar(x: float) -> float:
     return DAMAGE_FUNC[-1][1][1]
 
 
+# 減衰の区分線形テーブル (ベクトル評価用)。区間 k は [_SEG_X[k], _SEG_X[k+1])。
+_SEG_X = np.array([float(lo) for (lo, _hi), _ab in DAMAGE_FUNC])
+_SEG_A = np.array([float(a) for _x, (a, _b) in DAMAGE_FUNC])
+_SEG_B = np.array([float(b) for _x, (_a, b) in DAMAGE_FUNC])
+# 減衰が掛かり始める生ダメージ (第 1 区間 = 恒等 の終端)。
+DECAY_KNEE = float(DAMAGE_FUNC[0][0][1])
+
+
+def _seg_index(u: np.ndarray) -> np.ndarray:
+    """生ダメージ u が属する減衰区間。u < 0 は第 1 区間 (恒等) に入れる。"""
+    return np.clip(np.searchsorted(_SEG_X, u, side="right") - 1, 0, _SEG_X.size - 1)
+
+
+def decay_ext(u) -> np.ndarray:
+    """減衰関数 g(u) のベクトル版。simulation.decay と同値で、u < 0 は恒等に延長する
+    (病的な負倍率の設定でも未初期化値を返さないため)。"""
+    u = np.asarray(u, dtype=float)
+    k = _seg_index(u)
+    return _SEG_A[k] * u + _SEG_B[k]
+
+
+def decay_slope(u) -> np.ndarray:
+    """減衰関数の傾き g'(u) (区間内の右微分)。u < 0 は 1。"""
+    return _SEG_A[_seg_index(np.asarray(u, dtype=float))]
+
+
 def split_uniform_through_decay(a: float, b: float) -> list[tuple[float, float, float]]:
     """生ダメージ上の U(a, b) を decay を通して post-decay scale の混合へ分解する。
     各 decay セグメントに該当する部分が post-decay 域で 1 つの (退化しうる) 一様になる。
@@ -128,6 +157,43 @@ def expand_card_to_hit_mixture(
     if er > 0:
         mix.append(Uniform(er, 0.0, 0.0))
 
+    total = sum(u.weight for u in mix)
+    if total > 0:
+        for u in mix:
+            u.weight /= total
+    return mix
+
+
+def expand_card_to_raw_mixture(
+    card: dict, global_crit: float, global_evade: float, damage_mode: str,
+) -> list[Uniform]:
+    """HP依存カード用: 1Hit の **減衰前** の基礎ダメージ x の一様混合。
+
+    ゲームでは HP 倍率を掛けた後の 1 Hit に減衰が掛かる (実ダメージ = g(倍率·x))。
+    倍率は状態 (現在 HP) 依存なので、ここでは減衰分割せず生ダメージのまま返し、
+    減衰は mixed.py が倍率を掛けた後に適用する。会心/非会心は生の一様 1 成分ずつ、
+    miss は点質量 0。"""
+    crit_min = float(card.get("crit_min") or 0)
+    crit_max = float(card.get("crit_max") or 0)
+    normal_min = float(card.get("normal_min") or 0)
+    normal_max = float(card.get("normal_max") or 0)
+    cr_raw = card.get("crit_rate")
+    er_raw = card.get("evade_rate")
+    cr = float(cr_raw if cr_raw is not None else (global_crit or 0)) / 100.0
+    er = float(er_raw if er_raw is not None else (global_evade or 0)) / 100.0
+
+    stab = card.get("stability")
+    stab = None if (stab is None or stab == "") else float(stab)
+    raw_crit = raw_damage_bounds(crit_min, crit_max, stab, damage_mode)
+    raw_norm = raw_damage_bounds(normal_min, normal_max, stab, damage_mode)
+
+    mix: list[Uniform] = []
+    if (1 - er) * cr > 0:
+        mix.append(Uniform((1 - er) * cr, *raw_crit))
+    if (1 - er) * (1 - cr) > 0:
+        mix.append(Uniform((1 - er) * (1 - cr), *raw_norm))
+    if er > 0:
+        mix.append(Uniform(er, 0.0, 0.0))
     total = sum(u.weight for u in mix)
     if total > 0:
         for u in mix:
@@ -604,8 +670,13 @@ def build_product_from_cards(
     hp: HPParams, *, dp: bool = True,
 ) -> ProductDist:
     """カード列 + HP パラメータから積モデルの ProductDist を構築する。
-    各 Hit の基礎ダメージ x 混合 (= 減衰分割後) を Y = 1 - β x へ写す。"""
-    base_per_hit = build_hit_mixtures(cards, global_crit, global_evade, damage_mode)
+    各 Hit の減衰前の基礎ダメージ x 混合を Y = 1 - β x へ写す。倍率を掛けた後の
+    1 Hit が減衰に掛からない (倍率·x < DECAY_KNEE) 場合に限り厳密。掛かりうる場合は
+    mixed.build_dist_auto がグリッド DP へ回す。"""
+    base_per_hit: list[list[Uniform]] = []
+    for c in cards:
+        mix = expand_card_to_raw_mixture(c, global_crit, global_evade, damage_mode)
+        base_per_hit.extend([mix] * int(c.get("hits") or 1))
     ymix_per_hit = [y_mixture(base, hp.beta) for base in base_per_hit]
     return build_product_dist(ymix_per_hit, hp, dp=dp)
 
@@ -634,7 +705,8 @@ def mc_sum(hit_mixtures: list[list[Uniform]], n: int, rng: np.random.Generator) 
 
 def mc_product(base_per_hit: list[list[Uniform]], hp: HPParams,
                n: int, rng: np.random.Generator) -> np.ndarray:
-    """積モデル (HP依存) の累積ダメージ MC サンプル。漸化式 H_{n+1}=H_n-(βH_n+R0)x を直接回す。"""
+    """積モデル (HP依存) の累積ダメージ MC サンプル。base_per_hit は減衰前の基礎ダメージ。
+    漸化式 H_{n+1} = H_n - g((βH_n+R0)x) を直接回す (倍率 → 減衰の順、ゲーム準拠)。"""
     Hn = np.full(n, hp.H1, dtype=float)
     for base in base_per_hit:
         w = np.array([c.weight for c in base])
@@ -647,5 +719,5 @@ def mc_product(base_per_hit: list[list[Uniform]], hp: HPParams,
             if cnt == 0:
                 continue
             x[m] = rng.uniform(c.lo, c.hi, size=cnt) if c.hi > c.lo else c.lo
-        Hn = Hn - (hp.beta * Hn + hp.R0) * x
+        Hn = Hn - decay_ext((hp.beta * Hn + hp.R0) * x)
     return hp.H1 - Hn

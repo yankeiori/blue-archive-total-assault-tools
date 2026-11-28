@@ -5,9 +5,12 @@
  * (tests/test_cos.py で検証済み)。理論は docs/saddlepoint.md・docs/discrete.md・
  * docs/product.md を参照。
  *
- * 2 モデル:
+ * 3 モデル:
  *   - 和モデル (HP非依存): 合計 S_n = Σ X_i を COS 反転。
  *   - 積モデル (HP依存, ミカ型): D = H̃_1(1 - Π Y_n)、S = ln P = Σ ln Y_n を COS 反転。
+ *   - 混在モデル (HP依存 + 通常、または倍率込みで減衰域に届く HP依存ヒットを含む):
+ *     app/backend/mixed.py のグリッド DP。ゲームと同じく倍率を掛けた後の 1 Hit に
+ *     減衰を掛ける (docs/mixed.md §7)。
  *
  * Dash は assets/ の .js をファイル名昇順で読むため、本ファイル (cos.js) は
  * simulation.js より先にロードされ、simulation.js から window.dash_clientside.cos.* を
@@ -161,6 +164,44 @@
     return mix;
   }
 
+  /** HP依存カード用: 1Hit の **減衰前** の基礎ダメージ x の一様混合。
+   *  ゲームでは HP 倍率を掛けた後の 1 Hit に減衰が掛かる (実ダメージ = g(倍率·x)) ので、
+   *  ここでは減衰分割せず生ダメージのまま返す (cos.expand_card_to_raw_mixture の移植)。 */
+  function cardToRawMixture(p, globalCrit, globalEvade, damageMode, globalStab) {
+    var cr = (p.crit_rate != null ? parseFloat(p.crit_rate) : parseFloat(globalCrit || 0)) / 100;
+    var er = (p.evade_rate != null ? parseFloat(p.evade_rate) : parseFloat(globalEvade || 0)) / 100;
+    var stab = globalStab != null && globalStab !== "" ? parseFloat(globalStab) : null;
+    var cb = rawBounds(parseFloat(p.crit_min || 0), parseFloat(p.crit_max || 0), stab, damageMode);
+    var nb = rawBounds(parseFloat(p.normal_min || 0), parseFloat(p.normal_max || 0), stab, damageMode);
+    var mix = [];
+    if ((1 - er) * cr > 0) mix.push({ weight: (1 - er) * cr, lo: cb[0], hi: cb[1] });
+    if ((1 - er) * (1 - cr) > 0) mix.push({ weight: (1 - er) * (1 - cr), lo: nb[0], hi: nb[1] });
+    if (er > 0) mix.push({ weight: er, lo: 0.0, hi: 0.0 });
+    var totalW = 0, i;
+    for (i = 0; i < mix.length; i++) totalW += mix[i].weight;
+    if (totalW > 0) for (i = 0; i < mix.length; i++) mix[i].weight /= totalW;
+    return mix;
+  }
+
+  /** 減衰前の混合を k 倍してから減衰に通した混合 (β=0: HP依存 → 通常 g(R0·x))。 */
+  function decayedScaledMixture(mix, k) {
+    var out = [];
+    for (var j = 0; j < mix.length; j++) {
+      var lo = Math.min(mix[j].lo * k, mix[j].hi * k), hi = Math.max(mix[j].lo * k, mix[j].hi * k);
+      if (!(hi > lo)) {
+        var y = decay(lo);
+        out.push({ weight: mix[j].weight, lo: y, hi: y });
+      } else if (lo < 0) {
+        out.push({ weight: mix[j].weight, lo: lo, hi: hi });
+      } else {
+        var parts = splitUniformThroughDecay(lo, hi);
+        for (var i = 0; i < parts.length; i++)
+          out.push({ weight: mix[j].weight * parts[i].w, lo: parts[i].lo, hi: parts[i].hi });
+      }
+    }
+    return out;
+  }
+
   /** カードの「HP依存」フラグを正規化する (Checklist の list / bool / 未指定=true)。 */
   function hpDepFlag(p) {
     var v = p ? p.hp_dep : null;
@@ -169,14 +210,7 @@
     return !!v;
   }
 
-  /** 混合を k 倍にスケールする (β=0 の退化: HP依存 → 通常ダメージ R0·x)。 */
-  function scaleMixture(mix, k) {
-    return mix.map(function (c) {
-      return { weight: c.weight, lo: c.lo * k, hi: c.hi * k };
-    });
-  }
-
-  /** 指定カード群を [{mix, count, hpDep}] (カードごとに混合 + Hit数) に展開する。 */
+  /** 指定カード群を [{mix, rawMix, count, hpDep}] (カードごとに混合 + Hit数) に展開する。 */
   function buildGroups(indices, params, globalCrit, globalEvade, damageMode, globalStab) {
     var groups = [];
     for (var ii = 0; ii < indices.length; ii++) {
@@ -187,11 +221,14 @@
       // 敵の数を Hit 数に掛けて総ヒット数とする (未入力/不正は 1)。
       var enemies = parseInt(p.enemies || 1);
       if (!(enemies >= 1)) enemies = 1;
+      var dep = hpDepFlag(p);
       groups.push({
         idx: indices[ii],          // 元のカード index (蓄積スキルの対象指定で使う)
         mix: cardToMixture(p, globalCrit, globalEvade, damageMode, globalStab),
+        // HP依存ヒットは減衰前の基礎ダメージで持つ (HP依存モード時のみ使う)
+        rawMix: dep ? cardToRawMixture(p, globalCrit, globalEvade, damageMode, globalStab) : null,
         count: hits * enemies,
-        hpDep: hpDepFlag(p),
+        hpDep: dep,
       });
     }
     return groups;
@@ -655,108 +692,145 @@
   //   状態 s = 累積ダメージの 1 次元 Markov。同型連続ブロックごとに厳密 CDF
   //   (和モデル COS / 積モデル COS) をセル離散化したアフィンカーネル
   //   {(a_i, c_i, w_i): s' = a_i s + c_i} を密度へ適用する。
+  //   倍率 → 減衰 (docs/mixed.md §7): HP依存ヒットは減衰前の基礎ダメージ x で持ち、
+  //   倍率·x が減衰の屈曲点 (4,000,000) を超えうるヒットは d ブロックとして
+  //   1 発ずつ、状態ごとの増分 (一様箱の混合) を三角基底へ射影して伝播する。
   // ===========================================================================
   var MIXED_NODES_MIN = 33, MIXED_NODES_MAX = 512;
   var MIXED_GRID_MIN = 2001, MIXED_GRID_MAX = 16001;
+  var MIXED_COARSE_MIN = 1001, MIXED_COARSE_MAX = 4001;
   var MIXED_WINDOW_SIGMA = 13.0;
+  var DECAY_KNEE = SEGS[0].xMax;
+  var POINT_TOL = 1e-9;
 
-  /** 同型連続ブロックへ分割。{kind:"z"|"y", items:[{mix|ymix, count}]}。 */
-  function mixedBlocks(groups, beta) {
-    var blocks = [];
+  function mixBounds(mix) {
+    var lo = Infinity, hi = -Infinity;
+    for (var j = 0; j < mix.length; j++) {
+      if (mix[j].lo < lo) lo = mix[j].lo;
+      if (mix[j].hi > hi) hi = mix[j].hi;
+    }
+    return { lo: lo, hi: hi };
+  }
+  /** 累積ダメージ s (= H₁ - 現在HP) での倍率 β(H₁ - s) + R0。 */
+  function hpMult(s, hpP) { return hpP.beta * (hpP.H1 - s) + hpP.R0; }
+  /** HP依存ヒット 1 発の状態写像 s + g(倍率(s)·x) (decay は負を恒等で通す)。 */
+  function hpStep(x, s, hpP) { return s + decay(hpMult(s, hpP) * x); }
+
+  /** グループ列 → ヒット列 [{hp, mix, g}] (HP依存は減衰前の rawMix)。 */
+  function hitSeq(groups) {
+    var hits = [];
     for (var g = 0; g < groups.length; g++) {
-      var kind = groups[g].hpDep ? "y" : "z";
-      var entry = kind === "y"
-        ? { ymix: yMixture(groups[g].mix, beta), count: groups[g].count }
-        : { mix: groups[g].mix, count: groups[g].count };
-      if (blocks.length && blocks[blocks.length - 1].kind === kind) {
-        blocks[blocks.length - 1].items.push(entry);
+      var hp = groups[g].hpDep;
+      var mix = hp ? groups[g].rawMix : groups[g].mix;
+      for (var t = 0; t < groups[g].count; t++) hits.push({ hp: hp, mix: mix, g: g });
+    }
+    return hits;
+  }
+
+  /** 状態範囲の区間演算と各ヒットの種別 ("z" / "y" / "d")。mixed._state_pass の移植。 */
+  function statePass(hits, hpP) {
+    var lo = 0, hi = 0, kinds = [], pre = [];
+    for (var i = 0; i < hits.length; i++) {
+      pre.push([lo, hi]);
+      var b = mixBounds(hits[i].mix);
+      if (!hits[i].hp) { kinds.push("z"); lo += b.lo; hi += b.hi; continue; }
+      var m1 = hpMult(lo, hpP), m2 = hpMult(hi, hpP);
+      var uMax = Math.max(m1 * b.lo, m1 * b.hi, m2 * b.lo, m2 * b.hi);
+      kinds.push(uMax > DECAY_KNEE ? "d" : "y");
+      var c = [hpStep(b.lo, lo, hpP), hpStep(b.lo, hi, hpP),
+               hpStep(b.hi, lo, hpP), hpStep(b.hi, hi, hpP)];
+      lo = Math.min.apply(null, c);
+      hi = Math.max.apply(null, c);
+    }
+    return { kinds: kinds, pre: pre, lo: lo, hi: hi };
+  }
+
+  /** ヒット列を同型連続ブロックへ。z: {mix,count}、y: {ymix,count}、d: 1 発ずつ。 */
+  function mixedBlocks(hits, kinds, beta) {
+    var blocks = [];
+    for (var i = 0; i < hits.length; i++) {
+      var kind = kinds[i], last = blocks.length ? blocks[blocks.length - 1] : null;
+      if (kind === "d") { blocks.push({ kind: "d", mix: hits[i].mix }); continue; }
+      if (last && last.kind === kind) {
+        var it = last.items[last.items.length - 1];
+        if (it.src === hits[i].mix) { it.count += 1; continue; }
       } else {
-        blocks.push({ kind: kind, items: [entry] });
+        last = { kind: kind, items: [] };
+        blocks.push(last);
       }
+      last.items.push(kind === "y"
+        ? { ymix: yMixture(hits[i].mix, beta), count: 1, src: hits[i].mix }
+        : { mix: hits[i].mix, count: 1, src: hits[i].mix });
     }
     return blocks;
   }
 
-  /** 累積ダメージ D の厳密な (平均, 分散)。H̃ のモーメント再帰。 */
-  function mixedMoments(groups, hpP) {
+  /** 累積ダメージ D の厳密な (平均, 分散)。H̃ のモーメント再帰 (d ヒットが無い場合のみ)。 */
+  function mixedMoments(hits, hpP) {
     var m1 = hpP.Htil, m2 = hpP.Htil * hpP.Htil;
-    for (var g = 0; g < groups.length; g++) {
-      var cnt = groups[g].count, j, c;
-      if (groups[g].hpDep) {
-        var ym = yMixture(groups[g].mix, hpP.beta);
-        m1 *= Math.pow(yRawMoment(ym, 1), cnt);
-        m2 *= Math.pow(yRawMoment(ym, 2), cnt);
+    for (var i = 0; i < hits.length; i++) {
+      var mix = hits[i].mix, j, c;
+      if (hits[i].hp) {
+        var ym = yMixture(mix, hpP.beta);
+        m1 *= yRawMoment(ym, 1);
+        m2 *= yRawMoment(ym, 2);
       } else {
         var z1 = 0, z2 = 0;
-        for (j = 0; j < groups[g].mix.length; j++) {
-          c = groups[g].mix[j];
+        for (j = 0; j < mix.length; j++) {
+          c = mix[j];
           var mid = 0.5 * (c.lo + c.hi), h = 0.5 * (c.hi - c.lo);
           z1 += c.weight * mid;
           z2 += c.weight * (mid * mid + h * h / 3.0);
         }
-        for (var t = 0; t < cnt; t++) {
-          m2 = m2 - 2.0 * z1 * m1 + z2;
-          m1 = m1 - z1;
-        }
+        m2 = m2 - 2.0 * z1 * m1 + z2;
+        m1 = m1 - z1;
       }
     }
     return { mean: hpP.Htil - m1, var: Math.max(m2 - m1 * m1, 0) };
   }
 
-  /** 累積ダメージ D の厳密な台 [lo, hi] (H̃ の区間演算, β の符号によらない)。 */
-  function mixedSupport(groups, hpP) {
-    var hLo = hpP.Htil, hHi = hpP.Htil;
-    for (var g = 0; g < groups.length; g++) {
-      var cnt = groups[g].count, j;
-      if (groups[g].hpDep) {
-        var ym = yMixture(groups[g].mix, hpP.beta);
-        var yLo = Infinity, yHi = -Infinity;
-        for (j = 0; j < ym.length; j++) {
-          if (ym[j].lo < yLo) yLo = ym[j].lo;
-          if (ym[j].hi > yHi) yHi = ym[j].hi;
-        }
-        for (var t = 0; t < cnt; t++) {
-          var c1 = hLo * yLo, c2 = hLo * yHi, c3 = hHi * yLo, c4 = hHi * yHi;
-          hLo = Math.min(c1, c2, c3, c4);
-          hHi = Math.max(c1, c2, c3, c4);
-        }
-      } else {
-        var zLo = Infinity, zHi = -Infinity;
-        for (j = 0; j < groups[g].mix.length; j++) {
-          var m = groups[g].mix[j];
-          if (m.lo < zLo) zLo = m.lo;
-          if (m.hi > zHi) zHi = m.hi;
-        }
-        hLo -= cnt * zHi;
-        hHi -= cnt * zLo;
-      }
-    }
-    return { lo: hpP.Htil - hHi, hi: hpP.Htil - hLo };
-  }
-
-  /** セル境界 CDF から (セル中点, 質量) ノード列 (質量 0 のセルは除去)。 */
-  function cdfNodes(F, edges) {
+  /** セル境界の連続部 CDF から (セル中点, 両端, 質量) ノード列 (質量 0 のセルは除去)。
+   *  total は連続部の全質量 (原子分離後は 1 - 原子質量)。atoms があれば幅 0 の
+   *  点ノードとして厳密位置で足してから正規化する (位置量子化を避ける。mixed.py と同じ)。 */
+  function cdfNodes(F, edges, total, atoms) {
+    if (total === undefined) total = 1.0;
     var n = F.length, i;
     var G = new Float64Array(n);
     var run = 0;
     for (i = 0; i < n; i++) {
-      run = Math.max(run, Math.min(1, Math.max(0, F[i])));
+      run = Math.max(run, Math.min(total, Math.max(0, F[i])));
       G[i] = run;
     }
-    G[0] = 0.0; G[n - 1] = 1.0;
-    var mids = [], w = [], total = 0;
+    G[0] = 0.0; G[n - 1] = total;
+    var mids = [], lo = [], hi = [], w = [], total = 0;
     for (i = 0; i + 1 < n; i++) {
       var wi = G[i + 1] - G[i];
       if (wi > 1e-14) {
         mids.push(0.5 * (edges[i] + edges[i + 1]));
+        lo.push(edges[i]); hi.push(edges[i + 1]);
         w.push(wi);
         total += wi;
       }
     }
-    if (!mids.length) return { mids: [edges[n >> 1]], w: [1.0] };
-    for (i = 0; i < w.length; i++) w[i] /= total;
-    return { mids: mids, w: w };
+    if (atoms) {
+      for (i = 0; i < atoms.av.length; i++) {
+        var pm = atoms.cum[i + 1] - atoms.cum[i];
+        if (!(pm > 0)) continue;
+        mids.push(atoms.av[i]); lo.push(atoms.av[i]); hi.push(atoms.av[i]);
+        w.push(pm);
+        total += pm;
+      }
+    }
+    if (!mids.length) {
+      var e = edges[n >> 1];
+      return { mids: [e], lo: [e], hi: [e], w: [1.0] };
+    }
+    var sum = 0;
+    for (i = 0; i < w.length; i++) sum += w[i];
+    for (i = 0; i < w.length; i++) w[i] /= sum;
+    return { mids: mids, lo: lo, hi: hi, w: w };
   }
+  function atomMass(atomCum) { return atomCum ? atomCum.cum[atomCum.cum.length - 1] : 0; }
 
   function mixedNNodes(width, step) {
     if (!(width > 0) || !(step > 0)) return MIXED_NODES_MIN;
@@ -767,35 +841,37 @@
   function zBlockBounds(items) {
     var lo = 0, hi = 0;
     for (var i = 0; i < items.length; i++) {
-      var mLo = Infinity, mHi = -Infinity, mix = items[i].mix;
-      for (var j = 0; j < mix.length; j++) {
-        if (mix[j].lo < mLo) mLo = mix[j].lo;
-        if (mix[j].hi > mHi) mHi = mix[j].hi;
-      }
-      lo += items[i].count * mLo;
-      hi += items[i].count * mHi;
+      var b = mixBounds(items[i].mix);
+      lo += items[i].count * b.lo;
+      hi += items[i].count * b.hi;
     }
     return { lo: lo, hi: hi };
   }
 
-  /** ブロックのアフィンカーネル {a, c, w} (s' = a·s + c)。原子はセルへ吸収。 */
+  function pointKernel(a, c) {
+    return { a: [a], c: [c], w: [1.0], a1: [a], c1: [c], a2: [a], c2: [c] };
+  }
+
+  /** ブロックのカーネル。z/y はアフィン {a, c, w} + セル両端の写像 {a1,c1,a2,c2}
+   *  (純原子部は厳密位置の点ノード)。d は状態依存の非線形写像なので {kind:"d", mix}。 */
   function blockKernel(block, hpP, step) {
     var n, edges, F, i, nodes;
+    if (block.kind === "d") return { kind: "d", mix: block.mix };
     if (block.kind === "z") {
       var zb = zBlockBounds(block.items);
-      if (zb.hi - zb.lo <= 1e-9) {
-        return { a: [1.0], c: [0.5 * (zb.lo + zb.hi)], w: [1.0] };
-      }
+      if (zb.hi - zb.lo <= 1e-9) return pointKernel(1.0, 0.5 * (zb.lo + zb.hi));
       var dist = buildSumDist(block.items, true);
       n = mixedNNodes(zb.hi - zb.lo, step);
       edges = new Float64Array(n + 1);
       F = new Float64Array(n + 1);
+      var zac = dist.atomCum;
       for (i = 0; i <= n; i++) {
         edges[i] = zb.lo + (zb.hi - zb.lo) * i / n;
-        F[i] = dist.cdf(edges[i]);
+        F[i] = dist.cdf(edges[i]) - (zac ? atomStepCDF(zac, edges[i]) : 0);
       }
-      nodes = cdfNodes(F, edges);
-      return { a: nodes.mids.map(function () { return 1.0; }), c: nodes.mids, w: nodes.w };
+      nodes = cdfNodes(F, edges, 1.0 - atomMass(zac), zac);
+      var ones = nodes.mids.map(function () { return 1.0; });
+      return { a: ones, c: nodes.mids, w: nodes.w, a1: ones, c1: nodes.lo, a2: ones, c2: nodes.hi };
     }
     // y ブロック: ブロック積 π = ΠY。ln π の厳密 CDF をセル離散化。
     var sb = supportBoundsHits(block.items);
@@ -803,30 +879,100 @@
     var dmgScale = Math.abs(hpP.Htil) * Math.abs(Math.exp(B) - Math.exp(A));
     if (dmgScale <= 1e-9 || B - A <= 1e-12) {
       var pi0 = Math.exp(0.5 * (A + B));
-      return { a: [pi0], c: [hpP.Htil * (1.0 - pi0)], w: [1.0] };
+      return pointKernel(pi0, hpP.Htil * (1.0 - pi0));
     }
     var pd = buildProductDist(block.items, hpP, true);
     n = mixedNNodes(dmgScale, step);
     edges = new Float64Array(n + 1);
     F = new Float64Array(n + 1);
+    var yac = pd.atomCum;
     for (i = 0; i <= n; i++) {
       edges[i] = A + (B - A) * i / n;
-      F[i] = pd._cdfS(edges[i]);
+      F[i] = pd._cdfS(edges[i]) - (yac ? atomStepCDF(yac, edges[i]) : 0);
     }
-    nodes = cdfNodes(F, edges);
-    var a = [], c = [];
+    nodes = cdfNodes(F, edges, 1.0 - atomMass(yac), yac);
+    var k = { a: [], c: [], w: nodes.w, a1: [], c1: [], a2: [], c2: [] };
     for (i = 0; i < nodes.mids.length; i++) {
-      var pi = Math.exp(nodes.mids[i]);
-      a.push(pi);
-      c.push(hpP.Htil * (1.0 - pi));
+      var pi = Math.exp(nodes.mids[i]), p1 = Math.exp(nodes.lo[i]), p2 = Math.exp(nodes.hi[i]);
+      k.a.push(pi); k.c.push(hpP.Htil * (1.0 - pi));
+      k.a1.push(p1); k.c1.push(hpP.Htil * (1.0 - p1));
+      k.a2.push(p2); k.c2.push(hpP.Htil * (1.0 - p2));
     }
-    return { a: a, c: c, w: nodes.w };
+    return k;
   }
 
-  /** 前向き密度伝播: f'(t) = Σ_i (w_i/a_i) f((t - c_i)/a_i)。 */
-  function kernelForward(f, grid, kern) {
+  // ---- 三角 (hat) 基底への射影 (mixed.deposit_boxes の移植) ----
+  // node はノード質量、diff は「その番号以降の全ノードに足す」差分配列 (長さ n+1)。
+  function hatPoint(node, n, g0, step, pos, mass) {
+    var x = (pos - g0) / step;
+    if (x < 0) x = 0;
+    if (x > n - 1) x = n - 1;
+    var i = Math.min(Math.floor(x), n - 2), t = x - i;
+    node[i] += mass * (1 - t);
+    node[i + 1] += mass * t;
+  }
+  function hatEdge(node, diff, n, g0, step, e, v) {
+    var x = (e - g0) / step, j0 = Math.floor(x), th = x - j0;
+    if (j0 >= 0 && j0 < n) node[j0] += v * 0.5 * (1 - th) * (1 - th);
+    if (j0 + 1 >= 0 && j0 + 1 < n) node[j0 + 1] += v * (1 - 0.5 * th * th);
+    var st = j0 + 2;
+    if (st < 0) st = 0;
+    if (st < n) diff[st] += v;
+  }
+  function hatBox(node, diff, n, g0, step, lo, hi, mass) {
+    if (mass === 0) return;
+    if (hi - lo <= POINT_TOL * step) { hatPoint(node, n, g0, step, 0.5 * (lo + hi), mass); return; }
+    var v = mass / (hi - lo) * step;
+    hatEdge(node, diff, n, g0, step, lo, v);
+    hatEdge(node, diff, n, g0, step, hi, -v);
+  }
+  function trapW(j, n, step) { return (j === 0 || j === n - 1) ? 0.5 * step : step; }
+  /** ノード質量 + 差分配列 → 密度。 */
+  function hatToDensity(node, diff, n, step) {
+    var f = new Float64Array(n), run = 0;
+    for (var j = 0; j < n; j++) {
+      run += diff[j];
+      f[j] = (node[j] + run) / trapW(j, n, step);
+    }
+    return f;
+  }
+
+  /** 状態 s (質量 m) から d ヒット 1 発: 増分 = 「成分 × 減衰区間」の一様箱の混合。 */
+  function pushDecayHit(node, diff, n, g0, step, s, m, mix, hpP) {
+    var M = hpMult(s, hpP), last = SEGS.length - 1;
+    for (var c = 0; c < mix.length; c++) {
+      var u = mix[c], a = M * u.lo, b = M * u.hi;
+      var lo = Math.min(a, b), hi = Math.max(a, b), wm = m * u.weight;
+      if (!(hi > lo)) { hatPoint(node, n, g0, step, s + decay(lo), wm); continue; }
+      var width = hi - lo;
+      for (var k = 0; k <= last; k++) {
+        var eLo = k === 0 ? -Infinity : SEGS[k].xMin;
+        var eHi = k === last ? Infinity : SEGS[k].xMax;
+        var p = Math.max(lo, eLo), q = Math.min(hi, eHi);
+        if (!(q > p)) continue;
+        hatBox(node, diff, n, g0, step, s + SEGS[k].a * p + SEGS[k].b,
+               s + SEGS[k].a * q + SEGS[k].b, wm * (q - p) / width);
+      }
+    }
+  }
+  function decayForward(f, grid, mix, hpP) {
+    var n = grid.length, step = grid[1] - grid[0], g0 = grid[0];
+    var node = new Float64Array(n), diff = new Float64Array(n + 1);
+    for (var j = 0; j < n; j++) {
+      var m = f[j] * trapW(j, n, step);
+      if (m !== 0) pushDecayHit(node, diff, n, g0, step, grid[j], m, mix, hpP);
+    }
+    return hatToDensity(node, diff, n, step);
+  }
+
+  /** 前向き密度伝播。アフィンは f'(t) = Σ_i (w_i/a_i) f((t - c_i)/a_i) の補間で引くが、
+   *  左端ノードの半セル質量 (状態 0 の点質量) だけはセルの一様箱として押し出す
+   *  (補間で引くと端の外が 0 扱いになり、シフトの端数次第で質量が化けるため)。 */
+  function kernelForward(f, grid, kern, hpP) {
+    if (kern.kind === "d") return decayForward(f, grid, kern.mix, hpP);
     var n = grid.length, out = new Float64Array(n);
     var g0 = grid[0], step = grid[1] - grid[0];
+    var m0 = 0.5 * step * f[0];
     for (var i = 0; i < kern.a.length; i++) {
       var ai = kern.a[i], ci = kern.c[i], wi = kern.w[i] / ai;
       for (var k = 0; k < n; k++) {
@@ -834,8 +980,18 @@
         if (t < 0 || t > n - 1) continue;
         var i0 = Math.min(Math.floor(t), n - 2);
         var fr = t - i0;
-        out[k] += wi * (f[i0] * (1 - fr) + f[i0 + 1] * fr);
+        var f0 = i0 === 0 ? 0.0 : f[i0];
+        out[k] += wi * (f0 * (1 - fr) + f[i0 + 1] * fr);
       }
+    }
+    if (m0 !== 0) {
+      var node = new Float64Array(n), diff = new Float64Array(n + 1);
+      for (var q = 0; q < kern.w.length; q++) {
+        var e1 = kern.a1[q] * g0 + kern.c1[q], e2 = kern.a2[q] * g0 + kern.c2[q];
+        hatBox(node, diff, n, g0, step, Math.min(e1, e2), Math.max(e1, e2), kern.w[q] * m0);
+      }
+      var add = hatToDensity(node, diff, n, step);
+      for (var r = 0; r < n; r++) out[r] += add[r];
     }
     return out;
   }
@@ -856,81 +1012,154 @@
     }
   }
 
-  function depositAtoms(f, grid, atomCum, posOf) {
-    var av = atomCum.av, cum = atomCum.cum;
-    for (var i = 0; i < av.length; i++) {
-      depositMass(f, grid, posOf(av[i]), cum[i + 1] - cum[i]);
+  /** 連続部 CDF をグリッドの双対セル [t_j ± Δ/2] の質量へ射影した密度
+   *  (mixed.density_from_cdf の移植。pdf の標本化は不連続な箱で Gibbs を拾うため)。 */
+  function densityFromCdf(cdfCont, grid) {
+    var n = grid.length, step = grid[1] - grid[0], f = new Float64Array(n);
+    var prev = 0.0;
+    for (var j = 0; j < n; j++) {
+      var Fe = j < n - 1 ? cdfCont(grid[j] + 0.5 * step) : cdfCont(grid[n - 1]);
+      if (Fe < prev) Fe = prev;
+      f[j] = (Fe - prev) / trapW(j, n, step);
+      prev = Fe;
     }
+    return f;
   }
 
-  /** 状態 0 から最初のブロックを適用した密度 (厳密 pdf + 原子デポジット)。 */
+  /** 状態 0 から最初のブロックを適用した密度 (厳密 CDF のセル射影 + 原子デポジット)。 */
   function firstBlockDensity(block, hpP, grid) {
-    var f = new Float64Array(grid.length), k;
+    var f, k, i, n = grid.length, step = grid[1] - grid[0];
+    if (block.kind === "d") {
+      var node = new Float64Array(n), diff = new Float64Array(n + 1);
+      pushDecayHit(node, diff, n, grid[0], step, 0.0, 1.0, block.mix, hpP);
+      return hatToDensity(node, diff, n, step);
+    }
     if (block.kind === "z") {
       var zb = zBlockBounds(block.items);
       if (zb.hi - zb.lo <= 1e-9) {
+        f = new Float64Array(n);
         depositMass(f, grid, 0.5 * (zb.lo + zb.hi), 1.0);
         return f;
       }
       var dist = buildSumDist(block.items, true);
-      for (k = 0; k < grid.length; k++) f[k] += dist.pdf(grid[k]);
-      if (dist.atomCum) {
-        depositAtoms(f, grid, dist.atomCum, function (v) { return v; });
-      }
+      var ac = dist.atomCum;
+      f = densityFromCdf(function (x) {
+        return dist.cdf(x) - (ac ? atomStepCDF(ac, x) : 0);
+      }, grid);
+      if (ac) for (i = 0; i < ac.av.length; i++) depositMass(f, grid, ac.av[i], ac.cum[i + 1] - ac.cum[i]);
       return f;
     }
     var sb = supportBoundsHits(block.items);
     var dmgScale = Math.abs(hpP.Htil) * Math.abs(Math.exp(sb.hi) - Math.exp(sb.lo));
     if (dmgScale <= 1e-9 || sb.hi - sb.lo <= 1e-12) {
-      var pi0 = Math.exp(0.5 * (sb.lo + sb.hi));
-      depositMass(f, grid, hpP.Htil * (1.0 - pi0), 1.0);
+      f = new Float64Array(n);
+      depositMass(f, grid, hpP.Htil * (1.0 - Math.exp(0.5 * (sb.lo + sb.hi))), 1.0);
       return f;
     }
     var pd = buildProductDist(block.items, hpP, true);
-    for (k = 0; k < grid.length; k++) f[k] += pd.pdf(grid[k]);
+    var dAt = null;
     if (pd.atomCum) {
-      depositAtoms(f, grid, pd.atomCum, function (s) {
-        return hpP.Htil * (1.0 - Math.exp(s));
-      });
+      // ln π の原子 → ダメージ位置 (昇順に並べ直して階段 CDF を作る)
+      var pts = [];
+      for (k = 0; k < pd.atomCum.av.length; k++) {
+        pts.push([hpP.Htil * (1.0 - Math.exp(pd.atomCum.av[k])),
+                  pd.atomCum.cum[k + 1] - pd.atomCum.cum[k]]);
+      }
+      pts.sort(function (x, y) { return x[0] - y[0]; });
+      dAt = { av: [], cum: [0.0] };
+      for (k = 0; k < pts.length; k++) {
+        dAt.av.push(pts[k][0]);
+        dAt.cum.push(dAt.cum[k] + pts[k][1]);
+      }
     }
+    f = densityFromCdf(function (d) {
+      return pd.cdf(d) - (dAt ? atomStepCDF(dAt, d) : 0);
+    }, grid);
+    if (dAt) for (i = 0; i < dAt.av.length; i++) depositMass(f, grid, dAt.av[i], dAt.cum[i + 1] - dAt.cum[i]);
     return f;
   }
 
-  function buildMixedDist(groups, hpP) {
-    var blocks = mixedBlocks(groups, hpP.beta);
-    var mm = mixedMoments(groups, hpP);
-    var sp = mixedSupport(groups, hpP);
-    var std = Math.sqrt(mm.var);
+  /** 最も狭い連続成分のダメージ規模 (グリッド解像度の決定用)。 */
+  function minFeatureWidth(hits, sp, hpP) {
+    var wMin = Infinity;
+    var fac = Math.abs(hpP.Htil * hpP.beta);
+    for (var i = 0; i < hits.length; i++) {
+      var mix = hits[i].mix, kind = sp.kinds[i];
+      for (var j = 0; j < mix.length; j++) {
+        var c = mix[j];
+        if (!(c.hi > c.lo)) continue;
+        var w;
+        if (kind === "d") {
+          var ma = hpMult(sp.pre[i][0], hpP), mb = hpMult(sp.pre[i][1], hpP);
+          w = Math.max(Math.abs(decay(ma * c.hi) - decay(ma * c.lo)),
+                       Math.abs(decay(mb * c.hi) - decay(mb * c.lo)));
+        } else {
+          w = (c.hi - c.lo) * (kind === "y" ? fac : 1.0);
+        }
+        if (w > 0 && w < wMin) wMin = w;
+      }
+    }
+    return wMin;
+  }
+
+  function propagate(blocks, hpP, grid) {
+    var step = grid[1] - grid[0];
+    var f = firstBlockDensity(blocks[0], hpP, grid);
+    for (var bi = 1; bi < blocks.length; bi++) {
+      f = kernelForward(f, grid, blockKernel(blocks[bi], hpP, step), hpP);
+    }
+    return f;
+  }
+  function uniformGrid(a, b, n) {
+    var grid = new Float64Array(n), step = (b - a) / (n - 1);
+    for (var j = 0; j < n; j++) grid[j] = a + j * step;
+    return grid;
+  }
+  function densityMoments(f, grid) {
+    var n = grid.length, step = grid[1] - grid[0], m0 = 0, m1 = 0, m2 = 0;
+    for (var j = 0; j < n; j++) {
+      var m = f[j] * trapW(j, n, step);
+      m0 += m; m1 += m * grid[j]; m2 += m * grid[j] * grid[j];
+    }
+    if (!(m0 > 0)) return { mean: 0, var: 0 };
+    m1 /= m0; m2 /= m0;
+    return { mean: m1, var: Math.max(m2 - m1 * m1, 0) };
+  }
+
+  function buildMixedDist(groups, hpP, hits, sp) {
+    hits = hits || hitSeq(groups);
+    sp = sp || statePass(hits, hpP);
+    var blocks = mixedBlocks(hits, sp.kinds, hpP.beta);
+    var decayed = sp.kinds.indexOf("d") >= 0;
+    var wMin = minFeatureWidth(hits, sp, hpP);
     // 下端は中間状態 (累積 0 から立ち上がる) を覆うため 0。上端のみ ±13σ 窓。
-    var a = Math.min(0, sp.lo);
+    var a = Math.min(0, sp.lo), mm;
+    if (decayed) {
+      // 倍率 → 減衰の d ヒットがあると閉形式のモーメントが無いので、台全体の
+      // 粗いグリッドで 1 度伝播して平均・分散を得てから窓を決める。
+      var b0 = sp.hi > a ? sp.hi : a + Math.max(1, Math.abs(a) * 1e-9);
+      var nc = MIXED_COARSE_MIN;
+      if (isFinite(wMin) && wMin > 0) {
+        nc = Math.max(MIXED_COARSE_MIN, Math.min(MIXED_COARSE_MAX, Math.ceil((b0 - a) / (wMin / 4)) + 1));
+      }
+      var gc = uniformGrid(a, b0, nc);
+      mm = densityMoments(propagate(blocks, hpP, gc), gc);
+    } else {
+      mm = mixedMoments(hits, hpP);
+    }
+    var std = Math.sqrt(mm.var);
     var b = std > 0 ? Math.min(sp.hi, mm.mean + MIXED_WINDOW_SIGMA * std) : sp.hi;
     if (b - a <= 0) b = a + Math.max(1, Math.abs(a) * 1e-9);
 
     // グリッド解像度: 最も狭い連続成分 (ダメージ規模) を ~8 点で解像
-    var wMin = Infinity, g, j;
-    for (g = 0; g < groups.length; g++) {
-      var fac = groups[g].hpDep ? Math.abs(hpP.Htil * hpP.beta) : 1.0;
-      for (j = 0; j < groups[g].mix.length; j++) {
-        var c = groups[g].mix[j];
-        if (c.hi > c.lo) {
-          var w = (c.hi - c.lo) * fac;
-          if (w > 0 && w < wMin) wMin = w;
-        }
-      }
-    }
-    var n = MIXED_GRID_MIN;
+    var n = MIXED_GRID_MIN, j;
     if (isFinite(wMin) && wMin > 0) {
       n = Math.max(MIXED_GRID_MIN,
                    Math.min(MIXED_GRID_MAX, Math.ceil((b - a) / (wMin / 8)) + 1));
     }
-    var grid = new Float64Array(n);
-    var step = (b - a) / (n - 1);
-    for (j = 0; j < n; j++) grid[j] = a + j * step;
-
-    var f = firstBlockDensity(blocks[0], hpP, grid);
-    for (var bi = 1; bi < blocks.length; bi++) {
-      f = kernelForward(f, grid, blockKernel(blocks[bi], hpP, step));
-    }
+    var grid = uniformGrid(a, b, n);
+    var step = grid[1] - grid[0];
+    var f = propagate(blocks, hpP, grid);
 
     var cum = new Float64Array(n);
     for (j = 1; j < n; j++) cum[j] = cum[j - 1] + 0.5 * (f[j - 1] + f[j]) * step;
@@ -938,6 +1167,7 @@
     if (total > 0) {
       for (j = 0; j < n; j++) { cum[j] /= total; f[j] /= total; }
     }
+    if (decayed) { mm = densityMoments(f, grid); std = Math.sqrt(mm.var); }
 
     function interpUniform(vals, x, left, right) {
       var t = (x - a) / step;
@@ -948,7 +1178,7 @@
     }
 
     return {
-      kind: "mixed", a: a, b: b,
+      kind: "mixed", a: a, b: b, decayed: decayed,
       supportLo: sp.lo, supportHi: sp.hi,
       mean: mm.mean, std: std,
       cdf: function (x) {
@@ -977,6 +1207,8 @@
    * opts: {indices, params, globalCrit, globalEvade, globalStability, damageMode, hpMode, hp}
    *   hpMode === 'on' のとき、カード別の「HP依存」フラグ (hp_dep) に応じて
    *   全依存=積モデル / 依存なし=和モデル / 混在=混在モデル (グリッドDP)。
+   *   全依存でも、倍率を掛けた後に減衰が掛かりうるヒットがあれば積の構造が
+   *   壊れるので混在モデル (グリッドDP) で解く。
    * 返り値は {kind, mean, std, supportLo, supportHi, dMax?, cdf(x), pdf(x)}。
    */
   ns.cos.buildDist = function (opts) {
@@ -987,18 +1219,20 @@
       var anyDep = groups.some(function (g) { return g.hpDep; });
       var allDep = groups.every(function (g) { return g.hpDep; });
       if (hp.beta === 0) {
-        // β=0 (R1=R0): HP依存ヒットは倍率一定 R0·x の通常ダメージへ退化 → 和モデル
+        // β=0 (R1=R0): HP依存ヒットは倍率一定 R0 の通常ダメージ g(R0·x) へ退化 → 和モデル
         var conv = groups.map(function (g) {
-          return g.hpDep ? { mix: scaleMixture(g.mix, hp.R0), count: g.count } : g;
+          return g.hpDep ? { mix: decayedScaledMixture(g.rawMix, hp.R0), count: g.count } : g;
         });
         return buildSumDist(conv, true);
       }
       if (!anyDep) return buildSumDist(groups, true);
-      if (allDep) {
-        var ygroups = groups.map(function (gr) { return { ymix: yMixture(gr.mix, hp.beta), count: gr.count }; });
+      var hits = hitSeq(groups);
+      var sp = statePass(hits, hp);
+      if (allDep && sp.kinds.indexOf("d") < 0) {
+        var ygroups = groups.map(function (gr) { return { ymix: yMixture(gr.rawMix, hp.beta), count: gr.count }; });
         return buildProductDist(ygroups, hp, true);
       }
-      return buildMixedDist(groups, hp);
+      return buildMixedDist(groups, hp, hits, sp);
     }
     return buildSumDist(groups, true);
   };
