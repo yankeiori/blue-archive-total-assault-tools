@@ -17,8 +17,9 @@ DP 本体 (_SaveDP) はモデルに依存せず、価値関数・密度の演算
 
   * `_CosBackend`  : 係数空間 (COS/F&O)。和モデル・積モデル。増分が状態に依らないので
                      畳み込み = 特性関数の積、打ち切り = C/M 行列で求積なし。
-  * `_GridBackend` : アフィンカーネルのグリッド DP。混在モデル (HP依存 + 通常) は
-                     増分が状態に依存する (s' = a s + c) ため係数空間で閉じない。
+  * `_GridBackend` : ブロックカーネルのグリッド DP。混在モデル (HP依存 + 通常) と、
+                     倍率 → 減衰で減衰の掛かりうる HP依存ヒット (d) を含む列は
+                     増分が状態に依存する (s' = a s + c / 非線形) ため係数空間で閉じない。
 
 エントリは analyze (和) / analyze_product (積) / analyze_mixed (混在)。
 """
@@ -30,16 +31,21 @@ import numpy as np
 
 from app.backend.cos import (
     HPParams,
+    _atom_step_cdf,
     build_product_dist,
     build_sum_dist,
     support_bounds_hits,
-    y_mixture,
 )
 from app.backend.mixed import (
+    DecayKernel,
     _deposit,
     _eval_chunked,
     block_kernel,
+    density_from_cdf,
+    block_width,
     blocks_from_specs,
+    hit_kinds,
+    hp_step,
     kernel_forward,
     kernel_positions,
     kernel_backward,
@@ -217,21 +223,28 @@ class _CosBackend:
 class _BlockStarter:
     """セグメント先頭ブロックを「状態 s から」適用したときの増分密度。
 
-    s=0 で 1 度だけ厳密 pdf (+ 純原子) を作り、s>0 へは相似変換で移す。
+    s=0 で 1 度だけ増分の厳密 CDF (+ 純原子) を作り、s>0 へは相似変換で移す。
 
       通常 (z) ブロック: s' = s + T なので増分分布は s に依らない (k=1)。
       HP依存 (y) ブロック: s' = s + (H̃₁ - s)(1 - π) で、π の分布は s に依らない。
         よって増分は s=0 のときの k = (H̃₁ - s)/H̃₁ 倍の相似変換になる
         (docs/cutoff.md §3.1 の「現在 HP からの再スタート」表現)。
 
-    グリッドに点質量を落とすのではなく厳密 pdf から立ち上げるのは、
-    mixed.first_block_density と同じ理由 (点質量の格子量子化を避ける)。
+    グリッドに点質量を落とすのではなく厳密 CDF のセル差分から立ち上げるのは、
+    mixed.first_block_density と同じ理由 (点質量の格子量子化と pdf の Gibbs を避ける)。
+    倍率 → 減衰の d ブロックは相似変換で移せないので、状態ごとに箱分解から作る。
     """
 
     def __init__(self, block, hp: HPParams, n_u: int = 4001):
         kind, mixes = block
         self.kind = kind
         self.Htil = hp.Htil if hp is not None else 0.0
+        self.decay = None
+        if kind == "d":
+            # 倍率 → 減衰の d ヒットは相似変換で移せない (減衰区間が状態で変わる)
+            # が、状態 s ごとの増分は一様箱の混合として厳密に書けるので毎回作る。
+            self.decay = DecayKernel(mixes[0], hp)
+            return
         if kind == "z":
             lo = sum(min(u.lo for u in m) for m in mixes)
             hi = sum(max(u.hi for u in m) for m in mixes)
@@ -241,10 +254,10 @@ class _BlockStarter:
                 return
             dist = build_sum_dist(mixes)
             self.u = np.linspace(lo, hi, n_u)
-            self.pdf = np.maximum(_eval_chunked(dist.pdf, self.u), 0.0)
             self.atoms = ([] if dist.av is None
                           else [(float(v), float(p))
                                 for v, p in zip(dist.av, dist.ap)])
+            self.cdf = self._cont_cdf(dist.cdf, dist.av, dist.ap)
             return
         A, B = support_bounds_hits(mixes)
         if abs(self.Htil) * abs(math.exp(B) - math.exp(A)) <= 1e-9 or B - A <= 1e-12:
@@ -256,23 +269,38 @@ class _BlockStarter:
         d1 = self.Htil * (1.0 - math.exp(A))
         d2 = self.Htil * (1.0 - math.exp(B))
         self.u = np.linspace(min(d1, d2), max(d1, d2), n_u)
-        self.pdf = np.maximum(_eval_chunked(pd.pdf, self.u), 0.0)
+        d_at = (None if pd.av is None
+                else self.Htil * (1.0 - np.exp(np.asarray(pd.av, dtype=float))))
         self.atoms = ([] if pd.av is None
-                      else [(self.Htil * (1.0 - math.exp(float(v))), float(p))
-                            for v, p in zip(pd.av, pd.ap)])
+                      else [(float(d), float(p)) for d, p in zip(d_at, pd.ap)])
+        self.cdf = self._cont_cdf(pd.cdf, d_at, pd.ap)
+
+    def _cont_cdf(self, cdf_fn, av, ap) -> np.ndarray:
+        """増分の連続部 CDF を u 上に標本化 (単調化)。密度は CDF のセル差分で作る
+        (pdf の標本化は不連続な箱で Gibbs を拾い質量がずれるため。
+        mixed.density_from_cdf と同じ理由)。"""
+        F = _eval_chunked(cdf_fn, self.u)
+        if av is not None:
+            F = F - _atom_step_cdf(np.asarray(av, dtype=float),
+                                   np.asarray(ap, dtype=float), self.u)
+        return np.maximum.accumulate(np.clip(F, 0.0, None))
 
     def scale_at(self, s: float) -> float:
         """状態 s での相似比 k。z ブロックは 1、y ブロックは (H̃₁ - s)/H̃₁。"""
-        if self.kind == "z" or self.Htil == 0.0:
+        if self.kind in ("z", "d") or self.Htil == 0.0:
             return 1.0
         return max((self.Htil - s) / self.Htil, 1e-12)
 
     def density(self, grid: np.ndarray, s: float) -> np.ndarray:
+        if self.decay is not None:
+            return self.decay.start_density(grid, s)
         k = self.scale_at(s)
         f = np.zeros_like(grid)
         if self.u is not None:
-            f += np.interp((grid - s) / k, self.u, self.pdf,
-                           left=0.0, right=0.0) / k
+            cdf_u, u = self.cdf, self.u
+            f += density_from_cdf(
+                lambda x: np.interp((x - s) / k, u, cdf_u, left=0.0, right=cdf_u[-1]),
+                grid)
         for v, p in self.atoms:
             _deposit(f, grid, s + k * v, p)
         return f
@@ -329,19 +357,18 @@ class _GridBackend:
     def _max_final(self, cp: int, x: float) -> float:
         """関門 cp で累積 x のとき、以後どう転んでも超えられない最終ダメージ。
 
-        シフト HP h = H̃₁ - x を残りヒットで最小化する (各段は h について単調増加
-        なので貪欲で最適)。h·y は y の端 2 通りの小さいほうを取れば符号に依らない。
+        各ヒットの状態写像は s について単調増加 (HP依存ヒットは倍率 → 減衰の
+        φ_x(s) = s + g(倍率(s)·x) も含む) なので、各段で最大を取る貪欲で最適。
+        x 方向は倍率の符号で向きが変わるので両端の大きいほうを取る。
         """
-        h = self.Htil - x
+        s = float(x)
         for is_hp, mix in self._specs[self._bounds[cp]:]:
             if is_hp:
-                ym = y_mixture(mix, self.hp.beta)
-                y_lo = min(u.lo for u in ym)
-                y_hi = max(u.hi for u in ym)
-                h = min(h * y_lo, h * y_hi)
+                s = max(hp_step(min(u.lo for u in mix), s, self.hp),
+                        hp_step(max(u.hi for u in mix), s, self.hp))
             else:
-                h -= max(u.hi for u in mix)
-        return self.Htil - h
+                s += max(u.hi for u in mix)
+        return s
 
     def gate_floor(self, cp: int, D: float) -> float:
         """max_final(cp, ·) は x について単調増加なので二分法で逆に解く。"""
@@ -412,14 +439,7 @@ class _GridBackend:
 
 def _block_width(block, hp: HPParams) -> float:
     """ブロック増分のダメージ規模 (前向きグリッドの解像度決定用)。"""
-    kind, mixes = block
-    if kind == "z":
-        lo = sum(min(u.lo for u in m) for m in mixes)
-        hi = sum(max(u.hi for u in m) for m in mixes)
-        return hi - lo
-    lo = sum(math.log(min(u.lo for u in m)) for m in mixes)
-    hi = sum(math.log(max(u.hi for u in m)) for m in mixes)
-    return abs(hp.Htil) * abs(math.exp(hi) - math.exp(lo))
+    return block_width(block, hp)
 
 
 # ---------------------------------------------------------------------------
@@ -1023,7 +1043,9 @@ def analyze_mixed(hit_specs, hp: HPParams, checkpoints, save_points, hit_times,
     bounds, cps = _split_bounds(n, checkpoints)
     times = _seg_times(hit_times, bounds)
     succ = _seg_success(seg_success, len(bounds) - 1)
-    seg_blocks = [blocks_from_specs(specs[bounds[i]:bounds[i + 1]], hp.beta)
+    kinds = hit_kinds(specs, hp)          # 減衰の掛かりうる d は全体の状態範囲で判定
+    seg_blocks = [blocks_from_specs(specs[bounds[i]:bounds[i + 1]], hp,
+                                    kinds[bounds[i]:bounds[i + 1]])
                   for i in range(len(bounds) - 1)]
     s_hi = mixed_support(specs, hp)[1]
     if not (s_hi > 0):

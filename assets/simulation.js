@@ -205,8 +205,8 @@
   }
 
   // HP依存 (積/混在モデル) の累積ダメージ MC。
-  // HP依存ヒット: H_{n+1} = H_n - (βH_n + R0)·decay(raw)、通常ヒット: H_n - decay(raw)。
-  // 全ヒット HP依存なら従来の積モデル MC と同一。
+  // HP依存ヒット: H_{n+1} = H_n - decay((βH_n + R0)·raw) (倍率を掛けた後に減衰、ゲーム準拠)、
+  // 通常ヒット: H_n - decay(raw)。
   function simulateMixed(hp, hpP, nSamples) {
     var nHits = hp.critLows.length;
     var H = parseFloat(hpP.H), H1 = parseFloat(hpP.H1), R0 = parseFloat(hpP.R0), R1 = parseFloat(hpP.R1);
@@ -215,15 +215,12 @@
     for (var s = 0; s < nSamples; s++) {
       var Hn = H1;
       for (var h = 0; h < nHits; h++) {
-        var x = 0;
-        if (Math.random() >= hp.evadeRates[h]) {
-          var raw;
-          if (Math.random() < hp.critRates[h]) raw = hp.critLows[h] + Math.random() * (hp.critHighs[h] - hp.critLows[h]);
-          else raw = hp.normalLows[h] + Math.random() * (hp.normalHighs[h] - hp.normalLows[h]);
-          x = decay(raw);
-        }
-        if (hp.hpDeps[h]) Hn -= (beta * Hn + R0) * x;
-        else Hn -= x;
+        if (Math.random() < hp.evadeRates[h]) continue;
+        var raw;
+        if (Math.random() < hp.critRates[h]) raw = hp.critLows[h] + Math.random() * (hp.critHighs[h] - hp.critLows[h]);
+        else raw = hp.normalLows[h] + Math.random() * (hp.normalHighs[h] - hp.normalLows[h]);
+        if (hp.hpDeps[h]) Hn -= decay((beta * Hn + R0) * raw);
+        else Hn -= decay(raw);
       }
       out[s] = H1 - Hn;
     }
@@ -250,6 +247,14 @@
   // =========================================================================
   // コールバック: ドラッグ順同期
   // =========================================================================
+  // テスト用フック (tests/js/hp_check.js): HP依存 MC をカード設定から直接回す。
+  ns.sim._simulateMixedForTest = function (
+    indices, params, globalCrit, globalEvade, damageMode, globalStab, hpP, nSamples
+  ) {
+    var hitParams = extractHitParams(indices, params, globalCrit, globalEvade, damageMode, globalStab);
+    return simulateMixed(hitParams, hpP, nSamples);
+  };
+
   ns.sim.syncDragOrder = function (dragOrder, indices) {
     if (!dragOrder) return indices;
     try {

@@ -18,6 +18,7 @@ from app.backend.cos import (
     build_hit_mixtures,
     build_product_dist,
     build_sum_dist,
+    decay_ext,
     y_mixture,
 )
 from app.backend.mixed import (
@@ -330,7 +331,7 @@ def _mc_policy(specs, hp, cps, gates, D, n, rng):
             if m.any():
                 x[m] = rng.uniform(u.lo, u.hi, size=int(m.sum())) if u.hi > u.lo else u.lo
         if is_hp:
-            Hn = Hn - (hp.beta * Hn + hp.R0) * x
+            Hn = Hn - decay_ext((hp.beta * Hn + hp.R0) * x)      # 倍率 → 減衰
         else:
             Hn = Hn - x
         if t in cp_set:

@@ -15,7 +15,12 @@ from app.backend import (
 )
 from app.backend.accumulate import AccumWindow, CapSpec
 from app.backend.cos import HPParams, build_hit_mixtures, y_mixture
-from app.backend.mixed import card_is_hp_dep, hit_specs_from_cards, mixed_support
+from app.backend.mixed import (
+    card_is_hp_dep,
+    has_decay,
+    hit_specs_from_cards,
+    mixed_support,
+)
 from app.frontend.layout import (
     ACCUM_PRESETS,
     SO_DEFAULT_CARDS,
@@ -1235,10 +1240,17 @@ def run_restart(n_clicks, D, order, card_indices, param_values, param_ids,
                 raise ValueError
         except (TypeError, ValueError):
             return err("HP依存パラメータ (H, H1, R0, R1) を正しく入力してください。")
-        if all(dep_flags):
+        # HP依存ヒットは減衰前の基礎ダメージで持つ (倍率を掛けた後に減衰が掛かる)。
+        # 倍率·x が減衰域に届きうるヒットがあると積の構造が壊れるので、全ヒット
+        # HP依存でもグリッド DP (混在モデルの経路) で解く。
+        specs = hit_specs_from_cards(cards, float(global_crit or 0),
+                                     float(global_evade or 0),
+                                     damage_mode or "post_decay")
+        decayed = has_decay(specs, hp)
+        if all(dep_flags) and not decayed:
             if hp.Htil > 0 and D >= hp.Htil:
                 return err(f"目標 D は H̃₁={hp.Htil:,.0f} 未満にしてください(到達不能)。")
-            ymix = [y_mixture(m, hp.beta) for m in hits]
+            ymix = [y_mixture(m, hp.beta) for _f, m in specs]
             if saves:
                 try:
                     res = restart_save.analyze_product(
@@ -1252,9 +1264,6 @@ def run_restart(n_clicks, D, order, card_indices, param_values, param_ids,
             model_note = "積モデル(HP依存)"
             model_key = "product"
         else:
-            specs = hit_specs_from_cards(cards, float(global_crit or 0),
-                                         float(global_evade or 0),
-                                         damage_mode or "post_decay")
             d_max = mixed_support(specs, hp)[1]
             if D >= d_max:
                 return err(f"目標 D は最大可能ダメージ {d_max:,.0f} 未満にしてください(到達不能)。")
@@ -1268,7 +1277,12 @@ def run_restart(n_clicks, D, order, card_indices, param_values, param_ids,
             else:
                 res = restart_mixed.analyze_mixed(specs, hp, cps, hit_times, D,
                                                   seg_success=seg_success)
-            model_note = "混在モデル(HP依存+通常、グリッドDP)"
+            if all(dep_flags):
+                model_note = "HP依存(倍率→減衰、グリッドDP)"
+            elif decayed:
+                model_note = "混在モデル(HP依存+通常、倍率→減衰、グリッドDP)"
+            else:
+                model_note = "混在モデル(HP依存+通常、グリッドDP)"
             model_key = "mixed"
     else:
         if saves:
@@ -1628,6 +1642,14 @@ def flag_restart_stale(cfg, D, order, card_indices, param_values, cp_store,
     )
 
 
+def _product_ymix(cfg, hp):
+    """積モデル (全ヒット HP依存・減衰に掛からない) の Y 混合。HP依存ヒットは
+    減衰前の基礎ダメージから作る (hit_specs_from_cards)。"""
+    specs = hit_specs_from_cards(cfg["cards"], cfg["crit"], cfg["evade"],
+                                 cfg["damage_mode"])
+    return [y_mixture(m, hp.beta) for _f, m in specs]
+
+
 def _rebuild_for_config(cfg):
     """config からヒット混合・hit_times・(積モデルなら)ymix/hp を再構築する。"""
     hits = build_hit_mixtures(cfg["cards"], cfg["crit"], cfg["evade"],
@@ -1679,7 +1701,7 @@ def update_restart_interactive(slider_values, slider_ids, cfg):
         try:
             if cfg["model"] == "product":
                 hp = HPParams(**cfg["hp"])
-                ymix = [y_mixture(mm, hp.beta) for mm in hits]
+                ymix = _product_ymix(cfg, hp)
                 res = restart_save.analyze_product(
                     ymix, hp, cps, saves, cfg["hit_times"], D,
                     manual_gates=manual_gates, seg_success=seg_success)
@@ -1698,7 +1720,7 @@ def update_restart_interactive(slider_values, slider_ids, cfg):
             return go.Figure(), html.Div(f"⚠ {exc}", style={"color": "#d63031"})
     elif cfg["model"] == "product":
         hp = HPParams(**cfg["hp"])
-        ymix = [y_mixture(mm, hp.beta) for mm in hits]
+        ymix = _product_ymix(cfg, hp)
         res = restart_cos.analyze_product(ymix, hp, cps, cfg["hit_times"], D,
                                           manual_gates=manual_gates,
                                           seg_success=seg_success)

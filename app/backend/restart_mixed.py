@@ -3,8 +3,8 @@
 理論は docs/mixed.md §6.2 + docs/cutoff.md。混在モデルでも過程は累積ダメージ
 s = D_t を状態とする 1 次元 Markov 過程のままなので、restart.py と同じ
 Dinkelbach + 後ろ向き帰納 (Bermudan 型) が成立する。ただしセグメント増分は
-状態に依存する (アフィン: s' = a s + c) ため、シフト畳み込みではなく
-mixed.py のブロック集約アフィンカーネルで期待値・密度を伝播する:
+状態に依存する (アフィン: s' = a s + c、倍率 → 減衰の d ヒットは非線形) ため、
+シフト畳み込みではなく mixed.py のブロックカーネルで期待値・密度を伝播する:
 
     後ろ向き: E[V(s')] (s) = Σ_i w_i V(a_i s + c_i)   (評価点は前計算して再利用)
     前向き:   f'(t) = Σ_i (w_i/a_i) f((t - c_i)/a_i)
@@ -22,9 +22,11 @@ from app.backend.cos import HPParams
 from app.backend.mixed import (
     _deposit,
     block_kernel,
+    block_width,
     blocks_from_specs,
     build_dist_auto,
     first_block_density,
+    hit_kinds,
     kernel_backward,
     kernel_forward,
     kernel_positions,
@@ -57,21 +59,18 @@ def _split_bounds(n: int, checkpoints) -> tuple[list[int], list[int]]:
     return [0, *cps, n], cps
 
 
-def _segment_blocks(specs, bounds, beta):
-    return [blocks_from_specs(specs[bounds[i]:bounds[i + 1]], beta)
+def _segment_blocks(specs, bounds, hp: HPParams):
+    """セグメントごとのブロック列。ヒット種別 (減衰の掛かりうる d か) は戦闘開始
+    からの状態範囲で決まるので、全体で 1 度判定してからセグメントで切る。"""
+    kinds = hit_kinds(specs, hp)
+    return [blocks_from_specs(specs[bounds[i]:bounds[i + 1]], hp,
+                              kinds[bounds[i]:bounds[i + 1]])
             for i in range(len(bounds) - 1)]
 
 
 def _block_width(block, hp: HPParams) -> float:
     """ブロック増分のダメージ規模 (前向きグリッドの解像度決定用)。"""
-    kind, mixes = block
-    if kind == "z":
-        lo = sum(min(u.lo for u in m) for m in mixes)
-        hi = sum(max(u.hi for u in m) for m in mixes)
-        return hi - lo
-    lo = sum(math.log(min(u.lo for u in m)) for m in mixes)
-    hi = sum(math.log(max(u.hi for u in m)) for m in mixes)
-    return abs(hp.Htil) * abs(math.exp(hi) - math.exp(lo))
+    return block_width(block, hp)
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +203,7 @@ def analyze_mixed(hit_specs, hp: HPParams, checkpoints, hit_times, D,
     times = [float(sum(hit_times[bounds[i]:bounds[i + 1]]))
              for i in range(len(bounds) - 1)]
     succ = _norm_succ(seg_success, len(bounds) - 1)
-    seg_blocks = _segment_blocks(specs, bounds, hp.beta)
+    seg_blocks = _segment_blocks(specs, bounds, hp)
 
     full = build_dist_auto(specs, hp)
     base = baseline_nogate(full, times, D, succ)
